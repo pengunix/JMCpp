@@ -1,6 +1,6 @@
 /**
  * @file rs485_loopback.hpp
- * @brief 双串口 RS485 硬件回环延迟测量核心引擎（支持单向 A->B 与半双工乒乓 A->B->A 测量）。
+ * @brief 双串口 RS485 硬件回环延迟测量核心引擎（支持单向 A->B 与半双工乒乓 A->B->A 测量，支持自定义数据包长度）。
  */
 #ifndef RS485_LOOPBACK_HPP
 #define RS485_LOOPBACK_HPP
@@ -20,36 +20,61 @@
 namespace rs485_test {
 
 struct LoopbackPacket {
-  static constexpr size_t kReqSize = 20;   // Matches IM6014 TX packet size
-  static constexpr size_t kRspSize = 26;   // Matches IM6014 RX packet size
+  static constexpr size_t kReqSize = 20;        // Default request size (matches IM6014 TX)
+  static constexpr size_t kRspSize = 26;        // Default response size (matches IM6014 RX)
+  static constexpr size_t kMinPacketSize = 20;  // 4B hdr + 4B seq + 8B ts + 4B crc32
+  static constexpr size_t kMaxPacketSize = 4096;
   static constexpr uint8_t kReqMagic0 = 0xAA;
   static constexpr uint8_t kReqMagic1 = 0x55;
   static constexpr uint8_t kRspMagic0 = 0x55;
   static constexpr uint8_t kRspMagic1 = 0xAA;
 
-  static void encode_request(uint32_t seq, uint64_t tx_ts_ns,
-                             std::array<uint8_t, kReqSize>& out) noexcept {
-    out.fill(0);
+  static uint32_t calculate_crc32_bytes(const uint8_t* data, size_t len) noexcept {
+    const size_t aligned_len = len & ~static_cast<size_t>(3);
+    uint32_t crc = motor::IM6014Protocol::calculate_crc32(data, aligned_len);
+    const size_t rem = len - aligned_len;
+    if (rem > 0) {
+      std::array<uint8_t, 4> tail{};
+      std::memcpy(tail.data(), data + aligned_len, rem);
+      crc ^= motor::IM6014Protocol::calculate_crc32(tail.data(), tail.size());
+    }
+    return crc;
+  }
+
+  static bool encode_request(uint32_t seq, uint64_t tx_ts_ns,
+                             uint8_t* out, size_t len) noexcept {
+    if (out == nullptr || len < kMinPacketSize || len > kMaxPacketSize) return false;
     out[0] = kReqMagic0;
     out[1] = kReqMagic1;
     out[2] = 0xDE;
     out[3] = 0xAD;
     std::memcpy(&out[4], &seq, sizeof(seq));
     std::memcpy(&out[8], &tx_ts_ns, sizeof(tx_ts_ns));
-    const uint32_t crc = motor::IM6014Protocol::calculate_crc32(out.data(), 16);
-    std::memcpy(&out[16], &crc, sizeof(crc));
+    const size_t crc_off = len - sizeof(uint32_t);
+    for (size_t i = 16; i < crc_off; ++i) {
+      out[i] = static_cast<uint8_t>(i & 0xFF);
+    }
+    const uint32_t crc = calculate_crc32_bytes(out, crc_off);
+    std::memcpy(&out[crc_off], &crc, sizeof(crc));
+    return true;
+  }
+
+  static void encode_request(uint32_t seq, uint64_t tx_ts_ns,
+                             std::array<uint8_t, kReqSize>& out) noexcept {
+    encode_request(seq, tx_ts_ns, out.data(), out.size());
   }
 
   static bool decode_request(const uint8_t* data, size_t len,
                              uint32_t& seq_out, uint64_t& tx_ts_ns_out) noexcept {
-    if (data == nullptr || len < kReqSize) return false;
+    if (data == nullptr || len < kMinPacketSize || len > kMaxPacketSize) return false;
     if (data[0] != kReqMagic0 || data[1] != kReqMagic1 ||
         data[2] != 0xDE || data[3] != 0xAD) {
       return false;
     }
+    const size_t crc_off = len - sizeof(uint32_t);
     uint32_t crc_rx = 0;
-    std::memcpy(&crc_rx, &data[16], sizeof(crc_rx));
-    if (crc_rx != motor::IM6014Protocol::calculate_crc32(data, 16)) {
+    std::memcpy(&crc_rx, &data[crc_off], sizeof(crc_rx));
+    if (crc_rx != calculate_crc32_bytes(data, crc_off)) {
       return false;
     }
     std::memcpy(&seq_out, &data[4], sizeof(seq_out));
@@ -57,30 +82,40 @@ struct LoopbackPacket {
     return true;
   }
 
-  static void encode_response(uint32_t seq, uint64_t rx_ts_ns,
-                              std::array<uint8_t, kRspSize>& out) noexcept {
-    out.fill(0);
+  static bool encode_response(uint32_t seq, uint64_t rx_ts_ns,
+                              uint8_t* out, size_t len) noexcept {
+    if (out == nullptr || len < kMinPacketSize || len > kMaxPacketSize) return false;
     out[0] = kRspMagic0;
     out[1] = kRspMagic1;
     out[2] = 0xBE;
     out[3] = 0xEF;
     std::memcpy(&out[4], &seq, sizeof(seq));
     std::memcpy(&out[8], &rx_ts_ns, sizeof(rx_ts_ns));
-    // Same 4-byte-aligned CRC32 over bytes 2..21 (20 bytes) as IM6014 RX
-    const uint32_t crc = motor::IM6014Protocol::calculate_crc32(&out[2], 20);
-    std::memcpy(&out[22], &crc, sizeof(crc));
+    const size_t crc_off = len - sizeof(uint32_t);
+    for (size_t i = 16; i < crc_off; ++i) {
+      out[i] = static_cast<uint8_t>(i & 0xFF);
+    }
+    const uint32_t crc = calculate_crc32_bytes(out, crc_off);
+    std::memcpy(&out[crc_off], &crc, sizeof(crc));
+    return true;
+  }
+
+  static void encode_response(uint32_t seq, uint64_t rx_ts_ns,
+                              std::array<uint8_t, kRspSize>& out) noexcept {
+    encode_response(seq, rx_ts_ns, out.data(), out.size());
   }
 
   static bool decode_response(const uint8_t* data, size_t len,
                               uint32_t& seq_out, uint64_t& rx_ts_ns_out) noexcept {
-    if (data == nullptr || len < kRspSize) return false;
+    if (data == nullptr || len < kMinPacketSize || len > kMaxPacketSize) return false;
     if (data[0] != kRspMagic0 || data[1] != kRspMagic1 ||
         data[2] != 0xBE || data[3] != 0xEF) {
       return false;
     }
+    const size_t crc_off = len - sizeof(uint32_t);
     uint32_t crc_rx = 0;
-    std::memcpy(&crc_rx, &data[22], sizeof(crc_rx));
-    if (crc_rx != motor::IM6014Protocol::calculate_crc32(&data[2], 20)) {
+    std::memcpy(&crc_rx, &data[crc_off], sizeof(crc_rx));
+    if (crc_rx != calculate_crc32_bytes(data, crc_off)) {
       return false;
     }
     std::memcpy(&seq_out, &data[4], sizeof(seq_out));
@@ -104,6 +139,8 @@ struct DualPortLoopbackResult {
   int crc_errors{0};
   int seq_mismatches{0};
   bool ping_pong{true};
+  size_t req_packet_len{LoopbackPacket::kReqSize};
+  size_t rsp_packet_len{LoopbackPacket::kRspSize};
   LatencyStats one_way{};
   LatencyStats round_trip{};
 };
@@ -140,10 +177,21 @@ inline DualPortLoopbackResult run_dual_port_loopback(
     int64_t inter_probe_ns = 1000000,
     int rt_priority = 80,
     int cpu_a = -1,
-    int cpu_b = -1) {
+    int cpu_b = -1,
+    size_t req_packet_len = LoopbackPacket::kReqSize,
+    size_t rsp_packet_len = LoopbackPacket::kRspSize) {
+  req_packet_len = std::clamp(
+      req_packet_len, LoopbackPacket::kMinPacketSize, LoopbackPacket::kMaxPacketSize);
+  rsp_packet_len = std::clamp(
+      rsp_packet_len, LoopbackPacket::kMinPacketSize, LoopbackPacket::kMaxPacketSize);
+
   DualPortLoopbackResult res{};
   res.iterations = iterations;
   res.ping_pong = ping_pong;
+  res.req_packet_len = req_packet_len;
+  res.rsp_packet_len = rsp_packet_len;
+
+  const size_t rx_buf_size = std::max<size_t>(512, std::max(req_packet_len, rsp_packet_len) * 4);
 
   std::vector<double> one_way_samples;
   std::vector<double> rtt_samples;
@@ -161,7 +209,8 @@ inline DualPortLoopbackResult run_dual_port_loopback(
 
   std::thread b_thread([&]() {
     motor_rt::configure_thread_rt({"rs485_lb_b", SCHED_FIFO, rt_priority, cpu_b});
-    std::array<uint8_t, 512> buf{};
+    std::vector<uint8_t> buf(rx_buf_size, 0);
+    std::vector<uint8_t> rsp(rsp_packet_len, 0);
     size_t len = 0;
 
     // Drain any stale bytes on B
@@ -173,15 +222,18 @@ inline DualPortLoopbackResult run_dual_port_loopback(
       if (len >= buf.size()) len = 0;
       const int n = port_b.wait_and_read(buf.data() + len, buf.size() - len, 2);
       if (n <= 0) continue;
-      const int64_t t_rx = monotonic_now_ns();
+      int64_t t_rx = monotonic_now_ns();
       len += static_cast<size_t>(n);
 
-      while (port_b.read_nonblocking(buf.data() + len, buf.size() - len) > 0) {
-        // Note: already timestamped arrival; keep len updated
+      while (len < buf.size()) {
+        const int extra = port_b.read_nonblocking(buf.data() + len, buf.size() - len);
+        if (extra <= 0) break;
+        len += static_cast<size_t>(extra);
+        t_rx = monotonic_now_ns();
       }
 
       size_t off = 0;
-      while (len - off >= LoopbackPacket::kReqSize) {
+      while (len - off >= req_packet_len) {
         bool found = false;
         size_t hdr = off;
         for (size_t i = off; i + 1 < len; ++i) {
@@ -201,14 +253,14 @@ inline DualPortLoopbackResult run_dual_port_loopback(
           off = 0;
           break;
         }
-        if (len - hdr < LoopbackPacket::kReqSize) {
+        if (len - hdr < req_packet_len) {
           off = hdr;
           break;
         }
 
         uint32_t seq = 0;
         uint64_t tx_ts = 0;
-        if (LoopbackPacket::decode_request(&buf[hdr], LoopbackPacket::kReqSize, seq, tx_ts)) {
+        if (LoopbackPacket::decode_request(&buf[hdr], req_packet_len, seq, tx_ts)) {
           last_oneway_rx_ns.store(t_rx, std::memory_order_relaxed);
           last_oneway_seq.store(seq, std::memory_order_release);
 
@@ -216,11 +268,10 @@ inline DualPortLoopbackResult run_dual_port_loopback(
             if (turnaround_ns > 0) {
               motor_rt::sleep_relative_ns(turnaround_ns);
             }
-            std::array<uint8_t, LoopbackPacket::kRspSize> rsp{};
-            LoopbackPacket::encode_response(seq, static_cast<uint64_t>(t_rx), rsp);
+            LoopbackPacket::encode_response(seq, static_cast<uint64_t>(t_rx), rsp.data(), rsp.size());
             port_b.write_all(rsp.data(), rsp.size());
           }
-          off = hdr + LoopbackPacket::kReqSize;
+          off = hdr + req_packet_len;
         } else {
           b_crc_errors.fetch_add(1, std::memory_order_relaxed);
           off = hdr + 2;
@@ -239,16 +290,16 @@ inline DualPortLoopbackResult run_dual_port_loopback(
     motor_rt::sleep_relative_ns(100000);
   }
 
-  std::array<uint8_t, 512> a_buf{};
+  std::vector<uint8_t> a_buf(rx_buf_size, 0);
+  std::vector<uint8_t> req(req_packet_len, 0);
   while (port_a.read_nonblocking(a_buf.data(), a_buf.size()) > 0) {
   }
 
   for (int iter = 0; iter < iterations; ++iter) {
     const uint32_t seq = static_cast<uint32_t>(iter);
-    std::array<uint8_t, LoopbackPacket::kReqSize> req{};
 
     const int64_t t_tx = monotonic_now_ns();
-    LoopbackPacket::encode_request(seq, static_cast<uint64_t>(t_tx), req);
+    LoopbackPacket::encode_request(seq, static_cast<uint64_t>(t_tx), req.data(), req.size());
 
     if (!port_a.write_all(req.data(), req.size())) {
       ++res.timeouts;
@@ -270,37 +321,75 @@ inline DualPortLoopbackResult run_dual_port_loopback(
       }
       if (!ok) ++res.timeouts;
     } else {
-      // Wait for Port A to receive 26-byte pong response from Port B
+      // Wait for Port A to receive pong response from Port B
       size_t a_len = 0;
       bool ok = false;
       const int64_t deadline = t_tx + static_cast<int64_t>(timeout_ms) * 1000000LL;
       while (monotonic_now_ns() < deadline) {
+        if (a_len >= a_buf.size()) a_len = 0;
         const int n = port_a.wait_and_read(a_buf.data() + a_len, a_buf.size() - a_len, 2);
         if (n <= 0) continue;
-        const int64_t t_pong = monotonic_now_ns();
+        int64_t t_pong = monotonic_now_ns();
         a_len += static_cast<size_t>(n);
 
-        for (size_t i = 0; i + LoopbackPacket::kRspSize <= a_len; ++i) {
-          if (a_buf[i] == LoopbackPacket::kRspMagic0 &&
-              a_buf[i + 1] == LoopbackPacket::kRspMagic1) {
-            uint32_t rsp_seq = 0;
-            uint64_t b_rx_ns = 0;
-            if (LoopbackPacket::decode_response(&a_buf[i], LoopbackPacket::kRspSize, rsp_seq, b_rx_ns)) {
-              if (rsp_seq == seq) {
-                one_way_samples.push_back(
-                    static_cast<double>(static_cast<int64_t>(b_rx_ns) - t_tx) / 1000.0);
-                rtt_samples.push_back(static_cast<double>(t_pong - t_tx) / 1000.0);
-                ok = true;
-                break;
-              } else {
-                ++res.seq_mismatches;
-              }
-            } else {
-              ++res.crc_errors;
+        while (a_len < a_buf.size()) {
+          const int extra = port_a.read_nonblocking(a_buf.data() + a_len, a_buf.size() - a_len);
+          if (extra <= 0) break;
+          a_len += static_cast<size_t>(extra);
+          t_pong = monotonic_now_ns();
+        }
+
+        size_t a_off = 0;
+        while (a_len - a_off >= rsp_packet_len) {
+          bool found = false;
+          size_t hdr = a_off;
+          for (size_t i = a_off; i + 1 < a_len; ++i) {
+            if (a_buf[i] == LoopbackPacket::kRspMagic0 &&
+                a_buf[i + 1] == LoopbackPacket::kRspMagic1) {
+              hdr = i;
+              found = true;
+              break;
             }
+          }
+          if (!found) {
+            if (a_len > 0 && a_buf[a_len - 1] == LoopbackPacket::kRspMagic0) {
+              a_buf[0] = LoopbackPacket::kRspMagic0;
+              a_len = 1;
+            } else {
+              a_len = 0;
+            }
+            a_off = 0;
+            break;
+          }
+          if (a_len - hdr < rsp_packet_len) {
+            a_off = hdr;
+            break;
+          }
+
+          uint32_t rsp_seq = 0;
+          uint64_t b_rx_ns = 0;
+          if (LoopbackPacket::decode_response(&a_buf[hdr], rsp_packet_len, rsp_seq, b_rx_ns)) {
+            if (rsp_seq == seq) {
+              one_way_samples.push_back(
+                  static_cast<double>(static_cast<int64_t>(b_rx_ns) - t_tx) / 1000.0);
+              rtt_samples.push_back(static_cast<double>(t_pong - t_tx) / 1000.0);
+              ok = true;
+              break;
+            } else {
+              ++res.seq_mismatches;
+              a_off = hdr + rsp_packet_len;
+            }
+          } else {
+            ++res.crc_errors;
+            a_off = hdr + 2;
           }
         }
         if (ok) break;
+        if (a_off > 0) {
+          const size_t rem = a_len - a_off;
+          if (rem > 0) std::memmove(a_buf.data(), a_buf.data() + a_off, rem);
+          a_len = rem;
+        }
       }
       if (!ok) ++res.timeouts;
     }

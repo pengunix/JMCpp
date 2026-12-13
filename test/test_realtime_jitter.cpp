@@ -784,3 +784,71 @@ legs:
       75, -1, -1,
       [](const std::string& port) { return std::make_unique<MockCanTransport>(port); }));
 }
+
+TEST(RealtimeMotorTest, DualPortRs485LoopbackCustomPacketLength) {
+  // Verify variable-length codec (aligned and unaligned sizes) and CRC coverage on tail bytes
+  for (size_t pkt_len : {size_t{20}, size_t{62}, size_t{256}, size_t{1024}}) {
+    std::vector<uint8_t> req(pkt_len, 0);
+    std::vector<uint8_t> rsp(pkt_len, 0);
+    ASSERT_TRUE(rs485_test::LoopbackPacket::encode_request(42, 123456789ULL, req.data(), req.size()));
+    ASSERT_TRUE(rs485_test::LoopbackPacket::encode_response(42, 987654321ULL, rsp.data(), rsp.size()));
+
+    uint32_t seq = 0;
+    uint64_t ts = 0;
+    ASSERT_TRUE(rs485_test::LoopbackPacket::decode_request(req.data(), req.size(), seq, ts));
+    EXPECT_EQ(seq, 42u);
+    EXPECT_EQ(ts, 123456789ULL);
+
+    ASSERT_TRUE(rs485_test::LoopbackPacket::decode_response(rsp.data(), rsp.size(), seq, ts));
+    EXPECT_EQ(seq, 42u);
+    EXPECT_EQ(ts, 987654321ULL);
+
+    // Flip last payload byte before CRC to verify full-packet CRC coverage
+    req[pkt_len - 5] ^= 0x01;
+    EXPECT_FALSE(rs485_test::LoopbackPacket::decode_request(req.data(), req.size(), seq, ts));
+    rsp[pkt_len - 5] ^= 0x01;
+    EXPECT_FALSE(rs485_test::LoopbackPacket::decode_response(rsp.data(), rsp.size(), seq, ts));
+  }
+
+  std::vector<uint8_t> too_small(19, 0);
+  EXPECT_FALSE(rs485_test::LoopbackPacket::encode_request(0, 0, too_small.data(), too_small.size()));
+
+  for (size_t pkt_len : {size_t{62}, size_t{1024}}) {
+    int fds[2]{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds), 0);
+
+    SocketPairSerialTransport port_a(fds[0], "mock_ttyUSB0");
+    SocketPairSerialTransport port_b(fds[1], "mock_ttyUSB1");
+
+    const auto res = rs485_test::run_dual_port_loopback(
+        port_a, port_b, 50, true, 0, 50, 100000, 80, -1, -1, pkt_len, pkt_len);
+
+    EXPECT_EQ(res.req_packet_len, pkt_len);
+    EXPECT_EQ(res.rsp_packet_len, pkt_len);
+    EXPECT_EQ(res.one_way.valid_count, 50u);
+    EXPECT_EQ(res.round_trip.valid_count, 50u);
+    EXPECT_EQ(res.timeouts, 0);
+    EXPECT_EQ(res.crc_errors, 0);
+    EXPECT_EQ(res.seq_mismatches, 0);
+  }
+}
+
+TEST(RealtimeMotorTest, Rs485InitialPositionPopulatedOnInitialize) {
+  const std::string cfg_path = write_rs485_test_config_yaml();
+  motor_app::MotorControlSystem sys;
+  ASSERT_TRUE(sys.loadConfiguration(cfg_path));
+  ASSERT_TRUE(sys.initialize(
+      75, -1, -1, nullptr,
+      [](const std::string& port, int /*baudrate*/) {
+        return std::make_unique<MockSerialTransport>(port, 66100);
+      }));
+
+  // Without calling controlStep(), initial positions should already be populated from enable() feedback.
+  sys.updateState(false);
+  const auto& st = sys.latestStateFrame();
+  ASSERT_EQ(st.count, 16u);
+  for (size_t i = 0; i < st.count; ++i) {
+    EXPECT_GT(std::fabs(st.pos[i]), 1.0) << "motor index " << i << " still at 0.0 after initialize()";
+  }
+  sys.shutdown();
+}

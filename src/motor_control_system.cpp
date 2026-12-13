@@ -441,14 +441,46 @@ bool MotorControlSystem::initialize(int can_rt_priority, int tx_cpu, int rx_cpu,
     LOGI("Enabled motor bus controller[%zu]", i);
   }
 
+  // Wait briefly for each motor to report at least one feedback frame so initial positions are populated.
+  constexpr int kInitFeedbackTimeoutMs = 100;
+  constexpr int kInitRepollPeriodMs = 10;
+  for (int elapsed_ms = 0; elapsed_ms < kInitFeedbackTimeoutMs; ++elapsed_ms) {
+    bool all_ready = true;
+    const bool do_repoll = (elapsed_ms > 0) && ((elapsed_ms % kInitRepollPeriodMs) == 0);
+    for (size_t l = 0; l < num_runtime_legs_; ++l) {
+      const RuntimeLeg& leg = runtime_legs_[l];
+      for (size_t i = 0; i < leg.num_motors; ++i) {
+        const RuntimeMotorSlot& slot = leg.motors[i];
+        if (!slot.motor_ptr->has_feedback()) {
+          all_ready = false;
+          if (do_repoll) {
+            slot.controller->control_mit(*slot.motor_ptr, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+          }
+        }
+      }
+    }
+    if (all_ready) {
+      break;
+    }
+    motor_rt::sleep_relative_ns(1000000);
+  }
+
   LOGI("=================================================");
   LOGI("Motor Initial Positions:");
   for (size_t l = 0; l < num_runtime_legs_; ++l) {
     const RuntimeLeg& leg = runtime_legs_[l];
     for (size_t i = 0; i < leg.num_motors; ++i) {
       const motor::Motor* m = leg.motors[i].motor_ptr;
-      LOGI("  leg[%zu][%zu] (ID: 0x%02X): %.4f", l, i, m->GetSlaveId(),
-           m->Get_Position());
+      float pos = 0.0f;
+      float vel = 0.0f;
+      float tau = 0.0f;
+      m->get_state(pos, vel, tau);
+      if (m->has_feedback()) {
+        LOGI("  leg[%zu][%zu] (ID: 0x%02X): %.4f", l, i, m->GetSlaveId(), pos);
+      } else {
+        LOGW("  leg[%zu][%zu] (ID: 0x%02X): %.4f (no feedback received yet)",
+             l, i, m->GetSlaveId(), pos);
+      }
     }
   }
   LOGI("Total motors: %zu, Buses: %zu", total_motors_, owned_controllers_.size());

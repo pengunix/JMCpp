@@ -448,7 +448,7 @@ void UnitreeMotorControl::enable() {
         static_cast<uint8_t>(m->GetSlaveId()), 1, true, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, pkt);
     for (int i = 0; i < 3; ++i) {
       send_immediate(pkt);
-      motor_rt::sleep_relative_ns(500000);
+      motor_rt::sleep_relative_ns(2000000);
     }
   }
 }
@@ -463,7 +463,7 @@ void UnitreeMotorControl::disable() {
         static_cast<uint8_t>(m->GetSlaveId()), 0, false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, pkt);
     for (int i = 0; i < 3; ++i) {
       send_immediate(pkt);
-      motor_rt::sleep_relative_ns(500000);
+      motor_rt::sleep_relative_ns(2000000);
     }
   }
 }

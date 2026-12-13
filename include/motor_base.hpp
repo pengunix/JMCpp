@@ -157,6 +157,7 @@ class Motor {
   MotorType GetMotorType() const noexcept { return this->motor_type_; }
   Motor_id GetMasterId() const noexcept { return this->Master_id; }
   Motor_id GetSlaveId() const noexcept { return this->Slave_id; }
+  bool has_feedback() const noexcept { return state_seq_.load(std::memory_order_acquire) >= 2u; }
   float Get_Position() const noexcept { return state_q_.load(std::memory_order_relaxed); }
   float Get_Velocity() const noexcept { return state_dq_.load(std::memory_order_relaxed); }
   float Get_tau() const noexcept { return state_tau_.load(std::memory_order_relaxed); }
